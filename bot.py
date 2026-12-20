@@ -22,7 +22,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- настройки
-TOKEN = "9179792040:AAEdoAawKpNrl6bNwbtMayvW9HgXvzMDttg"          # токен берём из переменной окружения
+TOKEN = "YOU_TOKEN TG BOT FATHER"          # токен берём из переменной окружения
 DOWNLOAD_DIR = "downloads"
 COOKIES_FILE = "cookies.txt"                # если файл лежит рядом — используется автоматически
 TG_LIMIT = 49 * 1024 * 1024                 # лимит Bot API ~50 МБ
