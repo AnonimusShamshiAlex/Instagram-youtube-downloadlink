@@ -1,155 +1,285 @@
 import os
 import re
+import glob
+import uuid
+import shutil
 import asyncio
-import logging
 import hashlib
-from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+import logging
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+    filters, ContextTypes,
+)
 from telegram.request import HTTPXRequest
 import yt_dlp
 
-# Настройка логирования
 logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
-# Папка для временных файлов
+# ---------------------------------------------------------------- настройки
+TOKEN = "9179792040:AAEdoAawKpNrl6bNwbtMayvW9HgXvzMDttg"          # токен берём из переменной окружения
 DOWNLOAD_DIR = "downloads"
+COOKIES_FILE = "cookies.txt"                # если файл лежит рядом — используется автоматически
+TG_LIMIT = 49 * 1024 * 1024                 # лимит Bot API ~50 МБ
+MAX_PARALLEL = 4                            # сколько загрузок одновременно
+SEARCH_RESULTS = 5                          # сколько результатов показывать при поиске музыки
+
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+semaphore = asyncio.Semaphore(MAX_PARALLEL)
+
+URL_RE = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 
 
-def is_valid_url(text: str) -> bool:
-    """Простая проверка, является ли текст ссылкой."""
-    url_pattern = re.compile(
-        r'^(?:http|ftp)s?://'
-        r'(?:(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+(?:[A-Z]{2,6}\.?|[A-Z0-9-]{2,}\.?)|'
-        r'localhost|'
-        r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})'
-        r'(?::\d+)?'
-        r'(?:/?|[/?]\S+)$', re.IGNORECASE)
-    return re.match(url_pattern, text) is not None
-
-
-def download_video(url: str):
-    """
-    Скачивает видео по ссылке и возвращает путь к файлу.
-    Поддерживает YouTube, Instagram и многие другие сайты через yt-dlp.
-    """
-    file_hash = hashlib.md5(url.encode()).hexdigest()[:10]
-    output_template = os.path.join(DOWNLOAD_DIR, f"{file_hash}.%(ext)s")
-
-    ydl_opts = {
-        # Лучшее качество до 720p, чтобы чаще влезать в лимит Telegram (50 МБ)
-        'format': 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best',
-        'outtmpl': output_template,
-        'merge_output_format': 'mp4',
-        'quiet': True,
-        'no_warnings': True,
-        # Если Instagram/YouTube начнут требовать cookies — раскомментируйте строку ниже
-        # и положите рядом файл cookies.txt (экспорт из браузера):
-        # 'cookiefile': 'cookies.txt',
+# ---------------------------------------------------------------- yt-dlp
+def base_opts(workdir: str) -> dict:
+    opts = {
+        "outtmpl": os.path.join(workdir, "%(id)s.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 5,
+        "fragment_retries": 5,
+        "concurrent_fragment_downloads": 8,   # быстрая загрузка DASH/HLS фрагментов
+        "http_chunk_size": 10 * 1024 * 1024,  # обход троттлинга YouTube
+        "socket_timeout": 20,
+        "geo_bypass": True,
+        "restrictfilenames": True,
     }
-
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            filename = ydl.prepare_filename(info)
-            # После слияния формат может стать .mp4
-            if not os.path.exists(filename):
-                base, _ = os.path.splitext(filename)
-                if os.path.exists(base + ".mp4"):
-                    filename = base + ".mp4"
-            return filename
-    except Exception as e:
-        logger.error(f"Ошибка скачивания {url}: {e}")
-        return None
+    if os.path.exists(COOKIES_FILE):
+        opts["cookiefile"] = COOKIES_FILE
+    return opts
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обработчик команды /start."""
-    await update.message.reply_text(
-        "👋 Привет! Я бот для скачивания видео.\n\n"
-        "Просто отправь мне ссылку на видео с **YouTube** или **Instagram** (Reels, посты), "
-        "и я постараюсь его скачать и отправить тебе.\n\n"
-        "⚠️ **Важно:**\n"
-        "• Telegram ограничивает размер файлов (обычно 50 МБ), поэтому я качаю видео в качестве до 720p.\n"
-        "• Для Instagram может потребоваться авторизация, и некоторые ссылки могут не работать."
+def pick_file(workdir: str, exts=None):
+    files = [f for f in glob.glob(os.path.join(workdir, "*")) if not f.endswith((".part", ".ytdl"))]
+    if exts:
+        files = [f for f in files if f.lower().endswith(exts)]
+    return max(files, key=os.path.getsize) if files else None
+
+
+def download_video(url: str, workdir: str, max_height: int):
+    """Качает видео. Сначала ищем готовый mp4 одним файлом (без склейки — быстрее)."""
+    h = max_height
+    fmt = (
+        f"best[height<={h}][ext=mp4]/"
+        f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
+        f"best[height<={h}]/best"
     )
+    opts = base_opts(workdir)
+    opts.update({"format": fmt, "merge_output_format": "mp4"})
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    path = pick_file(workdir, (".mp4", ".mkv", ".webm", ".mov"))
+    return path, info
 
 
-async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Обрабатывает входящие сообщения, содержащие ссылки."""
-    url = update.message.text.strip()
+def download_audio(url: str, workdir: str):
+    """Достаёт звук и конвертирует в MP3 (нужен ffmpeg)."""
+    opts = base_opts(workdir)
+    opts.update({
+        "format": "bestaudio/best",
+        "postprocessors": [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }],
+    })
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    path = pick_file(workdir, (".mp3",))
+    return path, info
 
-    if not is_valid_url(url):
-        await update.message.reply_text("Пожалуйста, отправь корректную ссылку.")
-        return
 
-    status_msg = await update.message.reply_text("⏳ Скачиваю видео... Это может занять некоторое время.")
+def search_music(query: str):
+    """Быстрый поиск по YouTube (без загрузки)."""
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        res = ydl.extract_info(f"ytsearch{SEARCH_RESULTS}:{query}", download=False)
+    return [e for e in (res.get("entries") or []) if e and e.get("id")]
 
-    # Скачивание в отдельном потоке, чтобы не блокировать бота
-    loop = asyncio.get_event_loop()
-    file_path = await loop.run_in_executor(None, download_video, url)
 
-    if not file_path or not os.path.exists(file_path):
-        await status_msg.edit_text("❌ Не удалось скачать видео. Проверь ссылку или попробуй позже.")
-        return
+def fmt_duration(sec):
+    if not sec:
+        return "?"
+    sec = int(sec)
+    return f"{sec // 60}:{sec % 60:02d}"
 
-    # Проверка размера файла (лимит Telegram Bot API ~50 МБ)
-    file_size = os.path.getsize(file_path)
-    if file_size > 50 * 1024 * 1024:
-        await status_msg.edit_text(
-            f"⚠️ Видео слишком большое ({file_size // (1024 * 1024)} МБ). "
-            "Telegram не позволяет отправлять файлы больше 50 МБ через бота."
-        )
-        os.remove(file_path)
-        return
 
+# ---------------------------------------------------------------- отправка
+async def process(chat_id: int, url: str, mode: str, status_msg, context: ContextTypes.DEFAULT_TYPE):
+    """mode: 'v' — видео, 'a' — аудио MP3."""
+    workdir = os.path.join(DOWNLOAD_DIR, uuid.uuid4().hex)
+    os.makedirs(workdir, exist_ok=True)
     try:
-        await status_msg.edit_text("📤 Отправляю видео...")
-        with open(file_path, 'rb') as video_file:
-            await update.message.reply_video(
-                video=video_file,
-                caption="Готово! 🎬",
-                supports_streaming=True,
-                read_timeout=300,   # ждём до 5 минут на загрузку
-                write_timeout=300   # ждём до 5 минут на запись
-            )
-        # Удаляем сообщение-статус после успешной отправки
+        async with semaphore:
+            if mode == "a":
+                await status_msg.edit_text("🎵 Достаю музыку...")
+                path, info = await asyncio.to_thread(download_audio, url, workdir)
+                if not path:
+                    raise RuntimeError("audio file not found")
+                if os.path.getsize(path) > TG_LIMIT:
+                    await status_msg.edit_text("⚠️ Аудио больше 50 МБ — Telegram не даст отправить его ботом.")
+                    return
+                await status_msg.edit_text("📤 Отправляю...")
+                with open(path, "rb") as f:
+                    await context.bot.send_audio(
+                        chat_id=chat_id,
+                        audio=f,
+                        title=info.get("track") or info.get("title"),
+                        performer=info.get("artist") or info.get("uploader"),
+                        duration=int(info.get("duration") or 0) or None,
+                        read_timeout=300, write_timeout=300,
+                    )
+            else:
+                path, info = None, None
+                for height in (720, 480, 360, 240):
+                    await status_msg.edit_text(f"⏳ Скачиваю видео ({height}p)...")
+                    path, info = await asyncio.to_thread(download_video, url, workdir, height)
+                    if path and os.path.getsize(path) <= TG_LIMIT:
+                        break
+                    if path:
+                        os.remove(path)
+                        path = None
+                if not path:
+                    await status_msg.edit_text(
+                        "⚠️ Видео слишком большое даже в низком качестве (лимит Telegram — 50 МБ).\n"
+                        "Могу прислать только музыку из него — отправь ссылку ещё раз и выбери 🎵."
+                    )
+                    return
+                await status_msg.edit_text("📤 Отправляю...")
+                with open(path, "rb") as f:
+                    await context.bot.send_video(
+                        chat_id=chat_id,
+                        video=f,
+                        caption=(info.get("title") or "")[:200],
+                        supports_streaming=True,
+                        width=info.get("width"),
+                        height=info.get("height"),
+                        duration=int(info.get("duration") or 0) or None,
+                        read_timeout=300, write_timeout=300,
+                    )
         try:
             await status_msg.delete()
         except Exception:
             pass
+    except yt_dlp.utils.DownloadError as e:
+        logger.error(f"DownloadError {url}: {e}")
+        msg = str(e).lower()
+        if "login" in msg or "cookie" in msg or "private" in msg:
+            text = "🔒 Нужна авторизация (приватный/возрастной контент). Добавь cookies.txt рядом с ботом."
+        elif "ffmpeg" in msg:
+            text = "❌ На сервере не установлен ffmpeg."
+        else:
+            text = "❌ Не удалось скачать. Проверь ссылку (возможно, это пост только с фото или закрытый аккаунт)."
+        await status_msg.edit_text(text)
     except Exception as e:
-        logger.error(f"Ошибка отправки: {e}")
-        await status_msg.edit_text("❌ Ошибка при отправке видео в Telegram.")
+        logger.exception(f"Ошибка {url}: {e}")
+        await status_msg.edit_text("❌ Ошибка. Попробуй ещё раз позже.")
     finally:
-        if os.path.exists(file_path):
-            os.remove(file_path)
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- хендлеры
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "👋 Привет! Что я умею:\n\n"
+        "🎬 Скачиваю видео по ссылке: YouTube (включая Shorts), Instagram (Reels, /p/, /tv/), "
+        "TikTok, Facebook, Twitter/X, VK, Reddit, Pinterest, Twitch и ещё 1000+ сайтов.\n"
+        "🎵 Достаю музыку (MP3) из любого видео по ссылке.\n"
+        "🔎 Напиши название песни или исполнителя — найду и пришлю MP3.\n\n"
+        "Просто отправь ссылку или название!"
+    )
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.message.text or "").strip()
+    m = URL_RE.search(text)
+
+    if m:
+        url = m.group(0)
+        key = hashlib.md5(url.encode()).hexdigest()[:12]
+        store = context.bot_data.setdefault("urls", {})
+        if len(store) > 1000:
+            store.clear()
+        store[key] = url
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("🎬 Видео", callback_data=f"v:{key}"),
+            InlineKeyboardButton("🎵 Музыка MP3", callback_data=f"a:{key}"),
+        ]])
+        await update.message.reply_text("Что скачать?", reply_markup=kb, reply_to_message_id=update.message.message_id)
+        return
+
+    # Не ссылка — ищем музыку по названию
+    status = await update.message.reply_text("🔎 Ищу...")
+    try:
+        results = await asyncio.to_thread(search_music, text)
+    except Exception as e:
+        logger.error(f"Search error: {e}")
+        results = []
+    if not results:
+        await status.edit_text("😕 Ничего не нашёл. Попробуй другое название.")
+        return
+
+    buttons = [
+        [InlineKeyboardButton(
+            f"🎵 {(r.get('title') or '')[:48]} ({fmt_duration(r.get('duration'))})",
+            callback_data=f"s:{r['id']}",
+        )]
+        for r in results
+    ]
+    await status.edit_text("Выбери трек:", reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    action, _, value = query.data.partition(":")
+
+    if action in ("v", "a"):
+        url = context.bot_data.get("urls", {}).get(value)
+        if not url:
+            await query.edit_message_text("Ссылка устарела, отправь её заново.")
+            return
+        mode = action
+    elif action == "s":
+        url = f"https://www.youtube.com/watch?v={value}"
+        mode = "a"
+    else:
+        return
+
+    await query.edit_message_text("⏳ В очереди...")
+    asyncio.create_task(process(query.message.chat_id, url, mode, query.message, context))
 
 
 def main():
-    """Запуск бота."""
-    # ЗАМЕНИТЕ НА ВАШ ТОКЕН
-    TOKEN = "YOU_TOKENBOT"
+    if not TOKEN:
+        raise SystemExit("Задай токен: export BOT_TOKEN='твой_токен' (Windows: set BOT_TOKEN=...)")
 
-    # Увеличенные таймауты специально для отправки медиафайлов
-    custom_request = HTTPXRequest(
-        media_write_timeout=300.0,  # время на загрузку видео (5 минут)
-        connect_timeout=30.0,       # время на подключение
-        read_timeout=30.0           # время на ожидание ответа
+    request = HTTPXRequest(
+        connection_pool_size=20,
+        media_write_timeout=300.0,
+        connect_timeout=30.0,
+        read_timeout=30.0,
     )
-
-    application = Application.builder().token(TOKEN).request(custom_request).build()
-
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .request(request)
+        .concurrent_updates(True)
+        .build()
+    )
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(handle_button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
     logger.info("Бот запущен...")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
