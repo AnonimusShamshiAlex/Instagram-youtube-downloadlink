@@ -1,6 +1,17 @@
 # 🎬 Telegram Video Downloader Bot
 
-Простой Telegram-бот, который скачивает видео по ссылке и отправляет его обратно в чат. Поддерживает **YouTube**, **Instagram** (Reels, посты) и тысячи других сайтов благодаря библиотеке [`yt-dlp`](https://github.com/yt-dlp/yt-dlp).
+https://t.me/instagramxyoutubelinkdownloadbot
+
+Instagram, YouTube, TikTok, Facebook, Twitter/X, VK, Pinterest, Twitch, and 1000+ more websites.
+
+👋 Привет! Что я умею:
+
+🎬 Скачиваю видео по ссылке: YouTube (включая Shorts), Instagram (Reels, /p/, /tv/), TikTok, Facebook, Twitter/X, VK, Reddit, Pinterest, Twitch и ещё 1000+ сайтов.
+🎵 Достаю музыку (MP3) из любого видео по ссылке.
+🔎 Напиши название песни или исполнителя — найду и пришлю MP3.
+
+Просто отправь ссылку или название!
+Простой Telegram-бот, который скачивает видео по ссылке и отправляет его обратно в чат. Поддерживает **YouTube**, **Instagram** (Reels, посты) и тысячи других сайтов благодаря библиотеке [`yt-dlp`]
 
 ---
 
